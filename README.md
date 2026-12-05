@@ -8,6 +8,7 @@ It aggregates statistics, active time spans, workspace directories, tool executi
 
 - 👤 **Prompt Identity Mapping:** Parses and displays customizable subsets of the first and last prompts in full uncropped detail to instantly identify what the session was about (using the `--first` and `--last` options).
 - ⚙️ **No Truncation Streams:** Allows you to read raw tool execution results and assistant plans in full detail without arbitrary line constraints.
+- 📝 **Terminal Markdown Rendering:** Automatically renders headings, bold/italic/strikethrough text, code fences, tables, blockquotes, alerts, task lists, links, and LaTeX math formulas (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`, ```` ```math ````) with ANSI styling when viewing a conversation session (with `--raw` / `--no-markdown` available for raw output).
 - ⏱️ **Time Span Calculations:** Displays active duration ranges (in seconds, minutes, hours, or days) along with the last activity timestamp.
 - 🛠️ **Detailed Session Statistics:** Aggregates logs to show step counts, tool execution rates, and assistant reasoning/thinking iterations.
 - 📂 **Workspace Detection:** Automatically maps conversation IDs to their active local directories.
@@ -56,10 +57,11 @@ agy-explore -a --first 2 --last 2
 ```
 
 ### 4. Stream a Conversation Log to `less`
-To read a specific conversation session with full terminal color highlighting and tool detail:
+To read a specific conversation session with terminal-rendered Markdown, full ANSI color highlighting, and tool detail:
 ```bash
 agy-explore <conversation_id> | less -R -S
 ```
+Pass `--raw` (or `--no-markdown`) to view the unrendered raw Markdown instead.
 
 ### 5. Restore an Active Session Pointer
 To mark a past conversation as the active pointer for its project workspace (updates `last_conversations.json` pointer):
@@ -83,6 +85,7 @@ agy-explore --restore <conversation_id>
 - `--no-color`: Disable ANSI color terminal sequences.
 - `--no-thoughts`: Exclude assistant internal reasoning blocks to see only final user/assistant dialog.
 - `--no-tools`: Exclude raw tool execution logs.
+- `--raw`, `--no-markdown`: Display raw unrendered Markdown when streaming a conversation session.
 
 ---
 
