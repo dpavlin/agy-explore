@@ -83,6 +83,8 @@ agy-explore --restore <conversation_id>
 - `--no-color`: Disable ANSI color terminal sequences.
 - `--no-thoughts`: Exclude assistant internal reasoning blocks to see only final user/assistant dialog.
 - `--no-tools`: Exclude raw tool execution logs.
+- `--md`, `--markdown`: Export conversation transcript as clean GitHub-Flavored Markdown to stdout (full tool outputs, safe dynamic code fences).
+- `--glow`: Render conversation transcript as Markdown directly in `glow` (respects your `glow.yml` TUI/pager settings).
 
 ---
 

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import json
 import os
+import shutil
+import subprocess
 import sys
 import re
 import sqlite3
+import tempfile
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -100,8 +103,12 @@ def print_help():
     print("  --no-color              Disable ANSI color codes")
     print("  --no-thoughts           Exclude internal assistant thinking processes")
     print("  --no-tools              Exclude tool call/output logs")
+    print("  --md, --markdown        Export conversation transcript as clean GitHub-Flavored Markdown to stdout")
+    print("  --glow                  Render conversation transcript as Markdown directly in glow")
     print("\nExamples:")
     print("  agy-explore 4ba35ed8-5ef9-497c-b6d9-1a6cb3e11056 | less -R")
+    print("  agy-explore 4ba35ed8-5ef9-497c-b6d9-1a6cb3e11056 --glow")
+    print("  agy-explore 4ba35ed8-5ef9-497c-b6d9-1a6cb3e11056 --md > session.md")
     sys.exit(0)
 
 def clean_workspace_path(path_str):
@@ -1292,6 +1299,309 @@ def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=
         print(f"{CLR_BOLD}{CLR_BLUE}================================================================================{CLR_RESET}")
     debug_log(f"Successfully rendered {step_count} transcript steps (token calls: {t_calls}, in={t_in_total}, cache={t_cache_total}, out={t_out_total}).")
 
+def md_code_fence(text, lang=""):
+    """Wrap text in a Markdown code fence safely longer than any embedded backtick run."""
+    runs = re.findall(r"`{3,}", text)
+    fence_len = max((len(r) for r in runs), default=2) + 1
+    fence = "`" * max(3, fence_len)
+    body = text.rstrip("\n")
+    return f"{fence}{lang}\n{body}\n{fence}"
+
+def md_blockquote(text):
+    """Render multi-line text as a continuous Markdown blockquote (glow/Glamour-safe)."""
+    out_lines = []
+    for line in text.splitlines():
+        if line.strip():
+            out_lines.append(f"> {line}")
+        else:
+            out_lines.append(">")
+    return "\n".join(out_lines)
+
+def render_transcript_markdown(file_path, show_thoughts=True, show_tools=True, out=None):
+    """Export a conversation transcript as clean GitHub-Flavored Markdown suitable for glow."""
+    if out is None:
+        out = sys.stdout
+
+    debug_log(f"Starting Markdown export for transcript file: {file_path}")
+    sibling_db = resolve_sibling_conv_db(file_path)
+
+    # Derive session label (UUID if inside brain/<uuid>/.system_generated/logs/, else filename)
+    session_label = os.path.basename(file_path)
+    try:
+        p = Path(file_path).resolve()
+        if p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
+            session_label = p.parent.parent.parent.name
+    except Exception:
+        pass
+
+    steps = []
+    start_time = None
+    end_time = None
+    user_prompt_count = 0
+    tool_call_count = 0
+    thought_count = 0
+
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line_num, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                step = json.loads(line)
+            except json.JSONDecodeError as e:
+                debug_log(f"JSON decode failed on transcript line {line_num}: {e}")
+                continue
+            steps.append(step)
+
+            created_at_str = step.get("created_at")
+            if created_at_str and created_at_str != "N/A":
+                try:
+                    clean_t = created_at_str.replace("Z", "").split("+")[0]
+                    t_val = datetime.fromisoformat(clean_t)
+                    if start_time is None or t_val < start_time:
+                        start_time = t_val
+                    if end_time is None or t_val > end_time:
+                        end_time = t_val
+                except Exception:
+                    pass
+
+            if step.get("source") == "USER_EXPLICIT" and step.get("type") == "USER_INPUT":
+                user_prompt_count += 1
+            if step.get("thinking"):
+                thought_count += 1
+            if step.get("tool_calls"):
+                tool_call_count += len(step.get("tool_calls"))
+            elif step.get("type") in ["RUN_COMMAND", "VIEW_FILE", "LIST_DIRECTORY", "GREP_SEARCH", "COMMAND_OUTPUT"]:
+                tool_call_count += 1
+
+    # Pre-resolve per-turn tokens (Tier 1 JSONL + Tier 2 gen_metadata fallback)
+    has_jsonl_tokens = any("input_tokens" in s or "output_tokens" in s for s in steps)
+    gm_records = [] if has_jsonl_tokens else load_gen_metadata_tokens(sibling_db)
+    gm_idx = 0
+
+    t_calls = 0
+    t_in_total = 0
+    t_cache_total = 0
+    t_out_total = 0
+    t_think_total = 0
+    t_resp_total = 0
+    t_has_split = False
+    t_peak_ctx = 0
+    t_ctx_limit = 0
+    t_models = {}
+    turn_tokens_by_step = {}
+
+    for idx, step in enumerate(steps):
+        if step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE":
+            turn_in = turn_cache = turn_out = None
+            turn_model = None
+            if "input_tokens" in step or "output_tokens" in step:
+                turn_in = step.get("input_tokens") or 0
+                turn_cache = step.get("cache_read_tokens") or 0
+                turn_out = step.get("output_tokens") or 0
+                turn_model = step.get("model")
+            elif gm_idx < len(gm_records):
+                rec = gm_records[gm_idx]
+                gm_idx += 1
+                turn_in = rec["input_tokens"]
+                turn_cache = rec["cache_read_tokens"]
+                turn_out = rec["output_tokens"]
+                turn_model = rec.get("model")
+                t_think_total += rec["thinking_tokens"]
+                t_resp_total += rec["response_tokens"]
+                t_has_split = True
+                if rec["context_limit"] > t_ctx_limit:
+                    t_ctx_limit = rec["context_limit"]
+
+            if turn_in is not None:
+                t_calls += 1
+                t_in_total += turn_in
+                t_cache_total += turn_cache
+                t_out_total += turn_out
+                turn_ctx = turn_in + turn_cache
+                if turn_ctx > t_peak_ctx:
+                    t_peak_ctx = turn_ctx
+                if turn_model:
+                    m_entry = t_models.setdefault(turn_model, {"calls": 0, "total_tokens": 0})
+                    m_entry["calls"] += 1
+                    m_entry["total_tokens"] += turn_in + turn_cache + turn_out
+                turn_tokens_by_step[idx] = (turn_in, turn_cache, turn_out, turn_ctx)
+
+    if t_calls > 0 and not t_models and sibling_db:
+        db_model = load_gen_metadata_model(sibling_db)
+        if db_model:
+            t_models[db_model] = {"calls": t_calls, "total_tokens": t_in_total + t_cache_total + t_out_total}
+
+    # Resolve workspace best-effort
+    workspace = None
+    if sibling_db:
+        try:
+            conn = sqlite3.connect(f"file:{sibling_db}?mode=ro", uri=True)
+            row = conn.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+            conn.close()
+            if row and row[0]:
+                m = re.search(rb"file://(/[^\x00-\x1f\x7f-\xff\s\"'\)]+)", row[0])
+                if m:
+                    workspace = clean_workspace_path(m.group(1).decode("utf-8", "ignore"))
+        except Exception:
+            pass
+    if not workspace:
+        workspace = infer_workspace_from_transcript(file_path)
+
+    # Emit Markdown header and metadata table
+    buf = []
+    buf.append(f"# Session `{session_label}`\n")
+    buf.append("| Metric | Value |")
+    buf.append("|---|---|")
+    if workspace:
+        buf.append(f"| **Workspace** | `{workspace}` |")
+    if start_time and end_time:
+        dur = format_duration((end_time - start_time).total_seconds())
+        buf.append(f"| **Duration** | `{dur}` (`{start_time.strftime('%Y-%m-%d %H:%M')}` .. `{end_time.strftime('%Y-%m-%d %H:%M')}`) |")
+    buf.append(f"| **Statistics** | `{len(steps)}` steps · `{user_prompt_count}` prompts · `{tool_call_count}` tool calls · `{thought_count}` thoughts |")
+    if t_models:
+        sorted_models = [name for name, _ in sorted(t_models.items(), key=lambda kv: (-kv[1]["total_tokens"], kv[0]))]
+        buf.append(f"| **Model** | `{', '.join(sorted_models)}` |")
+    if t_calls > 0:
+        tok_summary_dict = {
+            "input_tokens": t_in_total,
+            "cache_read_tokens": t_cache_total,
+            "output_tokens": t_out_total,
+            "thinking_tokens": t_think_total,
+            "response_tokens": t_resp_total,
+            "has_thinking_split": t_has_split,
+            "peak_context": t_peak_ctx,
+            "context_limit": t_ctx_limit,
+            "source": None,
+        }
+        tok_table_val = format_token_summary(tok_summary_dict, verbosity=0).replace(" | ", " · ")
+        buf.append(f"| **Tokens** | {tok_table_val} |")
+    buf.append("")
+
+    # Emit conversation turns
+    turn_num = 0
+    pending_tool_calls = []
+    for idx, step in enumerate(steps):
+        source = step.get("source")
+        step_type = step.get("type")
+        time_str = step.get("created_at", "N/A")
+        content = step.get("content", "").strip()
+        thinking = step.get("thinking", "").strip()
+        tool_calls = step.get("tool_calls", [])
+
+        if source == "USER_EXPLICIT" and step_type == "USER_INPUT":
+            pending_tool_calls.clear()
+            turn_num += 1
+            req = content
+            if "<USER_REQUEST>" in content:
+                req = content.split("<USER_REQUEST>")[-1].split("</USER_REQUEST>")[0].strip()
+            buf.append("---\n")
+            buf.append(f"## 👤 Turn {turn_num} — User\n")
+            buf.append(f"*Timestamp: {time_str}*\n")
+            buf.append(f"{req}\n")
+
+        elif source == "MODEL":
+            if step_type == "PLANNER_RESPONSE":
+                tok_tuple = turn_tokens_by_step.get(idx)
+                meta_parts = [f"Timestamp: {time_str}"]
+                if tok_tuple:
+                    ti, tc, to, tctx = tok_tuple
+                    meta_parts.append(
+                        f"Tokens: {format_tokens(ti)} in + {format_tokens(tc)} cached + {format_tokens(to)} out (ctx {format_tokens(tctx)})"
+                    )
+                meta_line = f"*{' · '.join(meta_parts)}*\n"
+                meta_shown = False
+
+                if show_thoughts and thinking:
+                    buf.append("### 💭 Internal Thoughts\n")
+                    if not content:
+                        buf.append(meta_line)
+                        meta_shown = True
+                    buf.append(md_blockquote(thinking) + "\n")
+
+                if content:
+                    buf.append("### 🤖 Assistant\n")
+                    if not meta_shown:
+                        buf.append(meta_line)
+                        meta_shown = True
+                    buf.append(f"{content}\n")
+
+                if tool_calls:
+                    for tc_item in tool_calls:
+                        pending_tool_calls.append(tc_item.get("name") or "tool")
+                    if show_tools:
+                        buf.append("#### 🛠️ Tool Calls\n")
+                        if not meta_shown:
+                            buf.append(meta_line)
+                            meta_shown = True
+                        for tc_item in tool_calls:
+                            tc_name = tc_item.get("name") or "tool"
+                            tc_args = json.dumps(tc_item.get("args"), indent=2)
+                            buf.append(f"**`{tc_name}`**\n")
+                            buf.append(md_code_fence(tc_args, "json") + "\n")
+
+            elif step_type == "GENERIC" or step_type in [
+                "RUN_COMMAND", "VIEW_FILE", "LIST_DIRECTORY", "GREP_SEARCH",
+                "COMMAND_OUTPUT", "CODE_ACTION", "READ_URL_CONTENT",
+                "SEARCH_WEB", "ASK_QUESTION"
+            ]:
+                tool_label = pending_tool_calls.pop(0) if pending_tool_calls else step_type
+                if show_tools:
+                    if step_type != "GENERIC" and step_type.lower() != tool_label.lower():
+                        display_label = f"{tool_label} ({step_type})"
+                    else:
+                        display_label = tool_label
+                    buf.append(f"#### ⚙️ Output: `{display_label}` ({time_str})\n")
+                    if content:
+                        buf.append(md_code_fence(content, "") + "\n")
+                    else:
+                        buf.append("*(empty output)*\n")
+
+        elif source == "SYSTEM" and step_type == "ERROR_MESSAGE":
+            err_text = step.get("error") or content
+            if err_text:
+                buf.append(f"> ⚠️ **System Error** (`{time_str}`)\n>\n" + md_blockquote(err_text) + "\n")
+
+    if t_calls > 0:
+        buf.append("---\n")
+        buf.append(f"**Session Tokens ({t_calls} calls):** {format_token_summary(tok_summary_dict, verbosity=0)}\n")
+
+    md_text = "\n".join(buf)
+    out.write(md_text)
+    out.flush()
+    debug_log(
+        f"Exported Markdown: {len(steps)} steps, {turn_num} user turns, {t_calls} token calls, {len(md_text)} chars."
+    )
+
+def open_in_glow(file_path, show_thoughts=True, show_tools=True):
+    """Render transcript to a temporary Markdown file and display it in glow."""
+    glow_bin = shutil.which("glow")
+    if not glow_bin:
+        sys.stderr.write(f"{CLR_RED}[-] Error: 'glow' binary not found in PATH. Use --md to emit Markdown to stdout.{CLR_RESET}\n")
+        sys.exit(1)
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".md", prefix="agy-session-", encoding="utf-8", delete=False) as tf:
+            tmp_path = tf.name
+            render_transcript_markdown(file_path, show_thoughts=show_thoughts, show_tools=show_tools, out=tf)
+        debug_log(f"Launching glow: {glow_bin} {tmp_path}")
+        proc = subprocess.run([glow_bin, tmp_path])
+        debug_log(f"glow exited with code {proc.returncode}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+def dispatch_transcript(file_path, use_color, show_thoughts, show_tools, use_markdown, use_glow):
+    if use_glow:
+        open_in_glow(file_path, show_thoughts=show_thoughts, show_tools=show_tools)
+    elif use_markdown:
+        render_transcript_markdown(file_path, show_thoughts=show_thoughts, show_tools=show_tools)
+    else:
+        render_transcript(file_path, use_color, show_thoughts, show_tools)
+
 def main():
     global DEBUG_MODE
     args = sys.argv[1:]
@@ -1303,6 +1613,8 @@ def main():
     show_thoughts = "--no-thoughts" not in args
     show_tools = "--no-tools" not in args
     show_all = "-a" in args or "--all" in args
+    use_markdown = "--md" in args or "--markdown" in args
+    use_glow = "--glow" in args
     
     # Parse verbosity levels dynamically
     verbosity = 0
@@ -1365,7 +1677,7 @@ def main():
             pass
 
     debug_log(f"Starting agy-explore. Arguments: {args}")
-    debug_log(f"Options parsed - show_all: {show_all}, profile: {profile_filter}, use_color: {use_color}, show_thoughts: {show_thoughts}, show_tools: {show_tools}, debug: {DEBUG_MODE}, num_first: {num_first}, num_last: {num_last}, verbosity: {verbosity}")
+    debug_log(f"Options parsed - show_all: {show_all}, profile: {profile_filter}, use_color: {use_color}, show_thoughts: {show_thoughts}, show_tools: {show_tools}, use_markdown: {use_markdown}, use_glow: {use_glow}, debug: {DEBUG_MODE}, num_first: {num_first}, num_last: {num_last}, verbosity: {verbosity}")
     
     # Parse grep options and search terms
     search_words = []
@@ -1410,6 +1722,9 @@ def main():
         pos_args.append(arg)
 
     if not pos_args:
+        if use_markdown or use_glow:
+            sys.stderr.write(f"{CLR_RED}[-] Error: --md and --glow require a <conversation_id> or <path_to_jsonl_file>.{CLR_RESET}\n")
+            sys.exit(1)
         debug_log("No positional arguments. Cataloging active conversations.")
         list_conversations(
             show_all=show_all,
@@ -1426,7 +1741,7 @@ def main():
     debug_log(f"Evaluating target argument: '{target}'")
     if os.path.exists(target):
         debug_log(f"Target '{target}' exists as a local file. Rendering transcript.")
-        render_transcript(target, use_color, show_thoughts, show_tools)
+        dispatch_transcript(target, use_color, show_thoughts, show_tools, use_markdown, use_glow)
         sys.exit(0)
 
     # Check if target matches a conversation across profiles
@@ -1442,7 +1757,7 @@ def main():
         debug_log(f"Checking profile '{prof}' brain transcript path: '{brain_path}'")
         if os.path.exists(brain_path):
             debug_log(f"Target matches brain path in profile '{prof}'. Rendering transcript: {brain_path}")
-            render_transcript(brain_path, use_color, show_thoughts, show_tools)
+            dispatch_transcript(brain_path, use_color, show_thoughts, show_tools, use_markdown, use_glow)
             sys.exit(0)
 
         # Check binary state files
@@ -1452,18 +1767,19 @@ def main():
         if os.path.exists(pb_path) or os.path.exists(db_path):
             found_path = pb_path if os.path.exists(pb_path) else db_path
             debug_log(f"Target matches state file '{found_path}' in profile '{prof}'. Redirecting.")
-            print(f"{CLR_YELLOW}[!] Found binary state file at {found_path} (Profile: {prof}).{CLR_RESET}")
-            print(f"[*] Redirecting automatically to the JSONL log file under brain directory...")
+            if not (use_markdown or use_glow):
+                print(f"{CLR_YELLOW}[!] Found binary state file at {found_path} (Profile: {prof}).{CLR_RESET}")
+                print(f"[*] Redirecting automatically to the JSONL log file under brain directory...")
             redirect_path = os.path.join(gdir_str, "brain", target, ".system_generated", "logs", "transcript_full.jsonl")
             if not os.path.exists(redirect_path):
                 redirect_path = os.path.join(gdir_str, "brain", target, ".system_generated", "logs", "transcript.jsonl")
             debug_log(f"Redirecting to: {redirect_path}")
             if os.path.exists(redirect_path):
-                render_transcript(redirect_path, use_color, show_thoughts, show_tools)
+                dispatch_transcript(redirect_path, use_color, show_thoughts, show_tools, use_markdown, use_glow)
                 sys.exit(0)
             else:
                 debug_log(f"Redirect transcript file path does not exist: {redirect_path}")
-                print(f"{CLR_RED}[-] Error: Log file {redirect_path} does not exist.{CLR_RESET}")
+                sys.stderr.write(f"{CLR_RED}[-] Error: Log file {redirect_path} does not exist.{CLR_RESET}\n")
                 sys.exit(1)
 
     print(f"{CLR_RED}[-] Error: Could not resolve '{target}' to an existing file or conversation ID in any profile.{CLR_RESET}")
