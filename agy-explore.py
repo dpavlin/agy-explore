@@ -630,6 +630,10 @@ def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, 
         duration_str = format_duration(diff_sec)
 
     brain_files = get_generated_brain_files_detailed(uuid_str, str(gdir))
+    debug_log(
+        f"Session {uuid_str} stats: {total_steps} total steps, "
+        f"{len(user_prompts)} user prompts, {tool_call_count} tool calls, {thought_count} thoughts"
+    )
 
     return {
         "uuid": uuid_str,
@@ -724,7 +728,8 @@ def list_conversations(show_all=False, num_first=1, num_last=1, verbosity=0, sea
         print(f"  {CLR_BOLD}Profile:          {CLR_RESET} {CLR_YELLOW}{profs_str}{CLR_RESET}")
         print(f"  {CLR_BOLD}Project Directory:{CLR_RESET} {CLR_CYAN}{c['workspace']}{CLR_RESET}")
         print(f"  {CLR_BOLD}Active Duration:  {CLR_RESET} {c['duration']} (Last Activity: {c['mtime_str']})")
-        print(f"  {CLR_BOLD}Statistics:       {CLR_RESET} {c['total_steps']} total steps | {c['tool_calls']} tool calls executed | {c['thoughts']} reasoning cycles")
+        user_prompts = c.get("user_prompts", [])
+        print(f"  {CLR_BOLD}Statistics:       {CLR_RESET} {c['total_steps']} total steps | {len(user_prompts)} user prompts | {c['tool_calls']} tool calls executed | {c['thoughts']} reasoning cycles")
         
         # Display Tool Breakdown at Level 1+
         if verbosity >= 1 and c.get("tool_breakdown"):
@@ -751,8 +756,6 @@ def list_conversations(show_all=False, num_first=1, num_last=1, verbosity=0, sea
                 ext_stats = ", ".join([f"{count} {ext if ext else 'no-ext'}" for ext, count in counts.items()])
                 total_size = sum([f["size"] for f in brain_files])
                 print(f"  {CLR_BOLD}Generated Files Stat:{CLR_RESET} {CLR_CYAN}{len(brain_files)} file(s) ({ext_stats}) | Total Payload: {format_size(total_size)}{CLR_RESET}")
-        
-        user_prompts = c.get("user_prompts", [])
         
         # Extract first N prompts
         if num_first == 1:
