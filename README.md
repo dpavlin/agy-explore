@@ -110,6 +110,7 @@ See [experiments/README.md](experiments/README.md) for full documentation and em
 
 - **Binary Backend:** Integrates natively with `~/.local/bin/agy` (Antigravity CLI).
 - **Database Architecture:** Detailed specification of catalog (`conversation_summaries.db`) and session execution state (`conversations/<uuid>.db`) databases in [docs/database_architecture.md](docs/database_architecture.md).
+- **Token Usage Telemetry:** Specification of JSONL token fields, decoded SQLite `gen_metadata` Protobuf wire layout, and extraction logic in [docs/token_usage.md](docs/token_usage.md).
 - **Grep Matching Engine:** Detailed specification of greedy coverage and snippet selection logic in [docs/grep_matching.md](docs/grep_matching.md).
 - **Log Files Location:** Reads from `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` and `~/.gemini/antigravity-cli/history.jsonl`.
 - **Cache File Location:** Manages pointers in `~/.gemini/antigravity-cli/cache/last_conversations.json`.

@@ -293,7 +293,7 @@ CREATE TABLE `gen_metadata` (
     PRIMARY KEY (`idx`)
 );
 ```
-Payload contains generation identifiers, model name, request/response token allocations, and stop conditions.
+Payload contains generation identifiers, model name, request/response token allocations, and stop conditions. See [token_usage.md](token_usage.md) for the complete decoded Protobuf wire layout (`input_tokens`, `output_tokens`, `cache_read_tokens`, `thinking_tokens`, `response_tokens`, and context limits).
 
 #### 3.5. `executor_metadata`
 Stores execution environment parameters and linters:
