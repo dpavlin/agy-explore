@@ -285,6 +285,184 @@ def format_size(bytes_val):
     mb = kb / 1024.0
     return f"{mb:.1f} MB"
 
+def format_tokens(count):
+    if count < 1000:
+        return str(count)
+    if count < 1_000_000:
+        return f"{count / 1000.0:.1f}K"
+    return f"{count / 1_000_000.0:.2f}M"
+
+def _format_ctx_limit(limit):
+    if limit >= 1_000_000 and limit % 1_000_000 == 0:
+        return f"{limit // 1_000_000}M"
+    if 1000 <= limit < 1_000_000 and limit % 1000 == 0:
+        return f"{limit // 1000}K"
+    return format_tokens(limit)
+
+def _decode_varint(buf, pos):
+    res = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    raise ValueError("truncated varint")
+
+def _iter_proto_fields(buf):
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _decode_varint(buf, pos)
+        fnum, wtype = tag >> 3, tag & 7
+        if wtype == 0:
+            val, pos = _decode_varint(buf, pos)
+        elif wtype == 1:
+            val, pos = buf[pos:pos + 8], pos + 8
+        elif wtype == 2:
+            ln, pos = _decode_varint(buf, pos)
+            val, pos = buf[pos:pos + ln], pos + ln
+        elif wtype == 5:
+            val, pos = buf[pos:pos + 4], pos + 4
+        else:
+            break
+        yield fnum, wtype, val
+
+def parse_gen_metadata_blob(blob):
+    """Extract per-call token usage, model slug, and context limit from gen_metadata protobuf."""
+    usage = {}
+    model = None
+    context_limit = 0
+    try:
+        for fnum, wtype, val in _iter_proto_fields(blob):
+            if fnum == 1 and wtype == 2:
+                for sf, sw, sval in _iter_proto_fields(val):
+                    if sf == 4 and sw == 2:
+                        for uf, uw, uval in _iter_proto_fields(sval):
+                            if uw == 0:
+                                usage[uf] = uval
+                    elif sf == 9 and sw == 2:
+                        for nf, nw, nval in _iter_proto_fields(sval):
+                            if nf == 10 and nw == 2:
+                                for cf, cw, cval in _iter_proto_fields(nval):
+                                    if cf == 4 and cw == 0:
+                                        context_limit = cval
+                    elif sf == 19 and sw == 2:
+                        model = sval.decode("utf-8", "ignore")
+                    elif sf == 21 and sw == 2 and not model:
+                        model = sval.decode("utf-8", "ignore")
+    except Exception as ex:
+        debug_log(f"Failed parsing gen_metadata protobuf blob: {ex}")
+        return None
+    if not usage:
+        return None
+    return {
+        "input_tokens": usage.get(2, 0),
+        "output_tokens": usage.get(3, 0),
+        "cache_read_tokens": usage.get(5, 0),
+        "thinking_tokens": usage.get(9, 0),
+        "response_tokens": usage.get(10, 0),
+        "context_limit": context_limit,
+        "model": model,
+    }
+
+def load_gen_metadata_tokens(conv_db_path):
+    """Read per-turn token usage records from conversations/<uuid>.db gen_metadata table."""
+    if not conv_db_path or not os.path.isfile(conv_db_path):
+        return []
+    records = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{conv_db_path}?mode=ro", uri=True)
+        cur = conn.cursor()
+        for (blob,) in cur.execute("SELECT data FROM gen_metadata ORDER BY idx"):
+            if not blob:
+                continue
+            rec = parse_gen_metadata_blob(blob)
+            if rec:
+                records.append(rec)
+        debug_log(f"Loaded {len(records)} gen_metadata token records from {conv_db_path}")
+    except Exception as ex:
+        debug_log(f"Failed reading gen_metadata from {conv_db_path}: {ex}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return records
+
+def load_gen_metadata_model(conv_db_path):
+    """Fast single-row lookup of model slug from gen_metadata when JSONL omits model."""
+    if not conv_db_path or not os.path.isfile(conv_db_path):
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{conv_db_path}?mode=ro", uri=True)
+        row = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+        if row and row[0]:
+            rec = parse_gen_metadata_blob(row[0])
+            if rec and rec.get("model"):
+                return rec["model"]
+    except Exception as ex:
+        debug_log(f"Failed single-row model lookup from {conv_db_path}: {ex}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+def resolve_sibling_conv_db(transcript_path):
+    """Given .../brain/<uuid>/.system_generated/logs/transcript*.jsonl, return .../conversations/<uuid>.db if present."""
+    try:
+        p = Path(transcript_path).resolve()
+        # Expect .../<gdir>/brain/<uuid>/.system_generated/logs/<file>
+        if p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
+            uuid_dir = p.parent.parent.parent
+            if uuid_dir.parent.name == "brain":
+                gdir = uuid_dir.parent.parent
+                db_path = gdir / "conversations" / f"{uuid_dir.name}.db"
+                if db_path.is_file():
+                    return str(db_path)
+    except Exception:
+        pass
+    return None
+
+def format_token_summary(tok, verbosity=0, peak_label="Peak ctx"):
+    """Format compact single-line token summary for default or verbose output."""
+    in_t = tok.get("input_tokens", 0)
+    cache_t = tok.get("cache_read_tokens", 0)
+    out_t = tok.get("output_tokens", 0)
+    prompt_t = in_t + cache_t
+    total_t = prompt_t + out_t
+    hit_str = f" [{cache_t / prompt_t * 100.0:.1f}%]" if prompt_t > 0 else ""
+    peak_ctx = tok.get("peak_context", 0)
+    ctx_limit = tok.get("context_limit", 0)
+
+    if verbosity >= 1:
+        if tok.get("has_thinking_split"):
+            out_str = f"{out_t:,} out [{tok.get('thinking_tokens', 0):,} think / {tok.get('response_tokens', 0):,} resp]"
+        else:
+            out_str = f"{out_t:,} out"
+        if ctx_limit > 0:
+            peak_str = f"{peak_ctx:,}/{_format_ctx_limit(ctx_limit)} ({peak_ctx / ctx_limit * 100.0:.1f}%)"
+        else:
+            peak_str = f"{peak_ctx:,}"
+        src = tok.get("source")
+        src_str = f" [{src}]" if src else ""
+        return f"{format_tokens(total_t)} ({in_t:,} in + {cache_t:,} cached{hit_str} + {out_str}) | {peak_label}: {peak_str}{src_str}"
+
+    if ctx_limit > 0:
+        peak_str = f"{format_tokens(peak_ctx)}/{_format_ctx_limit(ctx_limit)} ({peak_ctx / ctx_limit * 100.0:.1f}%)"
+    else:
+        peak_str = format_tokens(peak_ctx)
+    return f"{format_tokens(total_t)} ({format_tokens(in_t)} in + {format_tokens(cache_t)} cached{hit_str} + {format_tokens(out_t)} out) | {peak_label}: {peak_str}"
+
 def is_text_file(filepath):
     try:
         with open(filepath, "rb") as f:
@@ -380,7 +558,7 @@ def get_generated_brain_files_detailed(session_uuid, gemini_dir=None):
             
     return sorted(files_found, key=lambda x: x["path"])
 
-def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, show_all, search_words, use_turn_matching, search_all):
+def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, show_all, search_words, use_turn_matching, search_all, verbosity=0):
     brain_dir = os.path.join(str(gdir), "brain")
     log_path = os.path.join(brain_dir, uuid_str, ".system_generated", "logs", "transcript_full.jsonl")
     if not os.path.exists(log_path):
@@ -435,6 +613,17 @@ def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, 
     thought_count = 0
     total_steps = 0
     tool_breakdown = {}
+    token_calls = 0
+    token_in = 0
+    token_cache = 0
+    token_out = 0
+    token_thinking = 0
+    token_response = 0
+    token_has_split = False
+    token_peak_ctx = 0
+    token_ctx_limit = 0
+    token_models = {}
+    token_source = None
 
     is_matched = True
     try:
@@ -493,6 +682,23 @@ def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, 
                     clean_content = clean_content.replace("\n", " ").strip()
 
                     user_prompts.append(clean_content)
+
+                if "input_tokens" in data or "output_tokens" in data:
+                    t_in = data.get("input_tokens") or 0
+                    t_cache = data.get("cache_read_tokens") or 0
+                    t_out = data.get("output_tokens") or 0
+                    token_calls += 1
+                    token_in += t_in
+                    token_cache += t_cache
+                    token_out += t_out
+                    turn_ctx = t_in + t_cache
+                    if turn_ctx > token_peak_ctx:
+                        token_peak_ctx = turn_ctx
+                    t_model = data.get("model")
+                    if t_model:
+                        m_entry = token_models.setdefault(t_model, {"calls": 0, "total_tokens": 0})
+                        m_entry["calls"] += 1
+                        m_entry["total_tokens"] += t_in + t_cache + t_out
 
                 # Extract searchable text for matching
                 steps_searchable.append((source, step_type, extract_searchable_text(data, search_all), idx + 1))
@@ -628,9 +834,76 @@ def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, 
         duration_str = format_duration(diff_sec)
 
     brain_files = get_generated_brain_files_detailed(uuid_str, str(gdir))
+
+    # Tier 2 SQLite gen_metadata fallback (older sessions without JSONL tokens)
+    # or verbose enrichment (thinking/response split + context window limit)
+    conv_db = os.path.join(str(gdir), "conversations", f"{uuid_str}.db")
+    if token_calls == 0:
+        gm_records = load_gen_metadata_tokens(conv_db)
+        if gm_records:
+            token_source = "gen_metadata"
+            token_has_split = True
+            for rec in gm_records:
+                token_calls += 1
+                t_in = rec["input_tokens"]
+                t_cache = rec["cache_read_tokens"]
+                t_out = rec["output_tokens"]
+                token_in += t_in
+                token_cache += t_cache
+                token_out += t_out
+                token_thinking += rec["thinking_tokens"]
+                token_response += rec["response_tokens"]
+                turn_ctx = t_in + t_cache
+                if turn_ctx > token_peak_ctx:
+                    token_peak_ctx = turn_ctx
+                if rec["context_limit"] > token_ctx_limit:
+                    token_ctx_limit = rec["context_limit"]
+                if rec["model"]:
+                    m_entry = token_models.setdefault(rec["model"], {"calls": 0, "total_tokens": 0})
+                    m_entry["calls"] += 1
+                    m_entry["total_tokens"] += t_in + t_cache + t_out
+    else:
+        token_source = "jsonl"
+        if verbosity >= 1:
+            gm_records = load_gen_metadata_tokens(conv_db)
+            if gm_records:
+                token_source = "jsonl+db"
+                token_has_split = True
+                backfill_models = not token_models
+                for rec in gm_records:
+                    token_thinking += rec["thinking_tokens"]
+                    token_response += rec["response_tokens"]
+                    if rec["context_limit"] > token_ctx_limit:
+                        token_ctx_limit = rec["context_limit"]
+                    if backfill_models and rec["model"]:
+                        m_entry = token_models.setdefault(rec["model"], {"calls": 0, "total_tokens": 0})
+                        m_entry["calls"] += 1
+                        m_entry["total_tokens"] += rec["input_tokens"] + rec["cache_read_tokens"] + rec["output_tokens"]
+        elif not token_models:
+            db_model = load_gen_metadata_model(conv_db)
+            if db_model:
+                token_models[db_model] = {"calls": token_calls, "total_tokens": token_in + token_cache + token_out}
+
+    token_usage = None
+    if token_calls > 0:
+        token_usage = {
+            "calls": token_calls,
+            "input_tokens": token_in,
+            "cache_read_tokens": token_cache,
+            "output_tokens": token_out,
+            "thinking_tokens": token_thinking,
+            "response_tokens": token_response,
+            "has_thinking_split": token_has_split,
+            "peak_context": token_peak_ctx,
+            "context_limit": token_ctx_limit,
+            "models": token_models,
+            "source": token_source,
+        }
+
     debug_log(
         f"Session {uuid_str} stats: {total_steps} total steps, "
-        f"{len(user_prompts)} user prompts, {tool_call_count} tool calls, {thought_count} thoughts"
+        f"{len(user_prompts)} user prompts, {tool_call_count} tool calls, {thought_count} thoughts, "
+        f"tokens({token_source or 'none'}): calls={token_calls} in={token_in} cache={token_cache} out={token_out} peak_ctx={token_peak_ctx}"
     )
 
     return {
@@ -647,6 +920,7 @@ def process_conversation_session(uuid_str, prof, gdir, workspace_mappings, cwd, 
         "workspace": workspace,
         "brain_files": brain_files,
         "tool_breakdown": tool_breakdown,
+        "token_usage": token_usage,
         "matched_snippets": matched_snippets,
         "total_matches": total_matches
     }
@@ -704,7 +978,7 @@ def list_conversations(show_all=False, num_first=1, num_last=1, verbosity=0, sea
 
             conv_entry = process_conversation_session(
                 uuid_str, prof, gdir, workspace_mappings, cwd, show_all,
-                search_words, use_turn_matching, search_all
+                search_words, use_turn_matching, search_all, verbosity=verbosity
             )
             if conv_entry:
                 seen_conversations[uuid_str] = conv_entry
@@ -727,7 +1001,23 @@ def list_conversations(show_all=False, num_first=1, num_last=1, verbosity=0, sea
         print(f"  {CLR_BOLD}Project Directory:{CLR_RESET} {CLR_CYAN}{c['workspace']}{CLR_RESET}")
         print(f"  {CLR_BOLD}Active Duration:  {CLR_RESET} {c['duration']} (Last Activity: {c['mtime_str']})")
         user_prompts = c.get("user_prompts", [])
-        print(f"  {CLR_BOLD}Statistics:       {CLR_RESET} {c['total_steps']} total steps | {len(user_prompts)} user prompts | {c['tool_calls']} tool calls executed | {c['thoughts']} reasoning cycles")
+        tok = c.get("token_usage")
+        model_stat_str = ""
+        if tok and tok.get("models"):
+            sorted_models = [
+                name for name, _ in sorted(tok["models"].items(), key=lambda kv: (-kv[1]["total_tokens"], kv[0]))
+            ]
+            model_stat_str = f" | model: {', '.join(sorted_models)}"
+        print(f"  {CLR_BOLD}Statistics:       {CLR_RESET} {c['total_steps']} total steps | {len(user_prompts)} user prompts | {c['tool_calls']} tool calls executed | {c['thoughts']} reasoning cycles{model_stat_str}")
+
+        if tok:
+            print(f"  {CLR_BOLD}Tokens:           {CLR_RESET} {CLR_MAGENTA}{format_token_summary(tok, verbosity)}{CLR_RESET}")
+            if verbosity >= 1 and tok.get("models"):
+                model_parts = [
+                    f"{name}: {info['calls']} calls ({format_tokens(info['total_tokens'])})"
+                    for name, info in sorted(tok["models"].items(), key=lambda kv: (-kv[1]["total_tokens"], kv[0]))
+                ]
+                print(f"  {CLR_BOLD}Models:           {CLR_RESET} {CLR_CYAN}{', '.join(model_parts)}{CLR_RESET}")
         
         # Display Tool Breakdown at Level 1+
         if verbosity >= 1 and c.get("tool_breakdown"):
@@ -823,7 +1113,28 @@ def list_conversations(show_all=False, num_first=1, num_last=1, verbosity=0, sea
                         print(f"    {CLR_WHITE}{l_hl}{CLR_RESET}")
                     print(f"    {CLR_DIM}--------------------------------------------------------------------------------{CLR_RESET}")
             
-    print("\n" + "="*80 + "\n")
+    tok_sessions = [c["token_usage"] for c in conversations if c.get("token_usage")]
+    if tok_sessions:
+        total_sess = len(conversations)
+        sess_word = "session" if total_sess == 1 else "sessions"
+        cov_str = f"{total_sess} {sess_word}" if len(tok_sessions) == total_sess else f"{total_sess} {sess_word}, {len(tok_sessions)} with tokens"
+        all_have_split = all(t.get("has_thinking_split") for t in tok_sessions)
+        grand_tok = {
+            "input_tokens": sum(t["input_tokens"] for t in tok_sessions),
+            "cache_read_tokens": sum(t["cache_read_tokens"] for t in tok_sessions),
+            "output_tokens": sum(t["output_tokens"] for t in tok_sessions),
+            "thinking_tokens": sum(t.get("thinking_tokens", 0) for t in tok_sessions),
+            "response_tokens": sum(t.get("response_tokens", 0) for t in tok_sessions),
+            "has_thinking_split": all_have_split,
+            "peak_context": max(t["peak_context"] for t in tok_sessions),
+            "context_limit": 0,
+            "source": None,
+        }
+        print("\n" + "="*80)
+        print(f"{CLR_BOLD}Total ({cov_str}):{CLR_RESET} {CLR_MAGENTA}{format_token_summary(grand_tok, verbosity, peak_label='Max ctx')}{CLR_RESET}")
+        print("="*80 + "\n")
+    else:
+        print("\n" + "="*80 + "\n")
 
 def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=True):
     if not use_color:
