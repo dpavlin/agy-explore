@@ -1146,6 +1146,20 @@ def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=
     
     step_count = 0
     pending_tool_calls = []
+    t_calls = 0
+    t_in_total = 0
+    t_cache_total = 0
+    t_out_total = 0
+    t_think_total = 0
+    t_resp_total = 0
+    t_has_split = False
+    t_peak_ctx = 0
+    t_ctx_limit = 0
+    gm_loaded = False
+    gm_records = []
+    gm_idx = 0
+    sibling_db = resolve_sibling_conv_db(file_path)
+
     with open(file_path, "r", encoding="utf-8") as f:
         for line_num, line in enumerate(f, 1):
             if not line.strip():
@@ -1177,15 +1191,54 @@ def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=
                 
             elif source == "MODEL":
                 if step_type == "PLANNER_RESPONSE":
+                    turn_badge = ""
+                    turn_in = turn_cache = turn_out = None
+                    if "input_tokens" in step or "output_tokens" in step:
+                        turn_in = step.get("input_tokens") or 0
+                        turn_cache = step.get("cache_read_tokens") or 0
+                        turn_out = step.get("output_tokens") or 0
+                    else:
+                        if not gm_loaded:
+                            gm_loaded = True
+                            gm_records = load_gen_metadata_tokens(sibling_db)
+                        if gm_idx < len(gm_records):
+                            rec = gm_records[gm_idx]
+                            gm_idx += 1
+                            turn_in = rec["input_tokens"]
+                            turn_cache = rec["cache_read_tokens"]
+                            turn_out = rec["output_tokens"]
+                            t_think_total += rec["thinking_tokens"]
+                            t_resp_total += rec["response_tokens"]
+                            t_has_split = True
+                            if rec["context_limit"] > t_ctx_limit:
+                                t_ctx_limit = rec["context_limit"]
+
+                    if turn_in is not None:
+                        t_calls += 1
+                        t_in_total += turn_in
+                        t_cache_total += turn_cache
+                        t_out_total += turn_out
+                        turn_ctx = turn_in + turn_cache
+                        if turn_ctx > t_peak_ctx:
+                            t_peak_ctx = turn_ctx
+                        turn_badge = f" | Tokens: {format_tokens(turn_in)} in + {format_tokens(turn_cache)} cached + {format_tokens(turn_out)} out (ctx {format_tokens(turn_ctx)})"
+
+                    badge_shown = False
                     if show_thoughts and thinking:
+                        hdr_badge = turn_badge if (turn_badge and not content) else ""
+                        if hdr_badge:
+                            badge_shown = True
                         print(f"{CLR_DIM}{CLR_YELLOW}--------------------------------------------------------------------------------{CLR_RESET}")
-                        print(f"{CLR_DIM}{CLR_YELLOW}🤖 ASSISTANT INTERNAL THOUGHTS{CLR_RESET}")
+                        print(f"{CLR_DIM}{CLR_YELLOW}🤖 ASSISTANT INTERNAL THOUGHTS{hdr_badge}{CLR_RESET}")
                         print(f"{CLR_DIM}{CLR_YELLOW}--------------------------------------------------------------------------------{CLR_RESET}")
                         print(f"{CLR_DIM}{CLR_YELLOW}{thinking}{CLR_RESET}\n")
                         
                     if content:
+                        hdr_badge = turn_badge if (turn_badge and not badge_shown) else ""
+                        if hdr_badge:
+                            badge_shown = True
                         print(f"{CLR_BOLD}{CLR_GREEN}--------------------------------------------------------------------------------{CLR_RESET}")
-                        print(f"{CLR_BOLD}{CLR_GREEN}🤖 ASSISTANT RESPONSE | Timestamp: {time}{CLR_RESET}")
+                        print(f"{CLR_BOLD}{CLR_GREEN}🤖 ASSISTANT RESPONSE | Timestamp: {time}{hdr_badge}{CLR_RESET}")
                         print(f"{CLR_BOLD}{CLR_GREEN}--------------------------------------------------------------------------------{CLR_RESET}")
                         print(f"{content}\n")
                         
@@ -1194,7 +1247,8 @@ def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=
                             tc_name = tc.get("name") or "tool"
                             pending_tool_calls.append(tc_name)
                         if show_tools:
-                            print(f"{CLR_BOLD}{CLR_MAGENTA}🛠️ TOOL CALLS REQUESTED:{CLR_RESET}")
+                            hdr_badge = turn_badge if (turn_badge and not badge_shown) else ""
+                            print(f"{CLR_BOLD}{CLR_MAGENTA}🛠️ TOOL CALLS REQUESTED{hdr_badge}:{CLR_RESET}")
                             for tc in tool_calls:
                                 tc_name = tc.get("name")
                                 tc_args = json.dumps(tc.get("args"), indent=2)
@@ -1220,7 +1274,23 @@ def render_transcript(file_path, use_color=True, show_thoughts=True, show_tools=
                 if err_text:
                     print(f"{CLR_BOLD}{CLR_RED}⚠️ SYSTEM ERROR | Timestamp: {time}{CLR_RESET}")
                     print(f"{CLR_RED}{err_text}{CLR_RESET}\n")
-    debug_log(f"Successfully rendered {step_count} transcript steps.")
+
+    if t_calls > 0:
+        render_tok = {
+            "input_tokens": t_in_total,
+            "cache_read_tokens": t_cache_total,
+            "output_tokens": t_out_total,
+            "thinking_tokens": t_think_total,
+            "response_tokens": t_resp_total,
+            "has_thinking_split": t_has_split,
+            "peak_context": t_peak_ctx,
+            "context_limit": t_ctx_limit,
+            "source": None,
+        }
+        print(f"{CLR_BOLD}{CLR_BLUE}================================================================================{CLR_RESET}")
+        print(f"{CLR_BOLD}Session Tokens ({t_calls} calls):{CLR_RESET} {CLR_MAGENTA}{format_token_summary(render_tok, verbosity=0)}{CLR_RESET}")
+        print(f"{CLR_BOLD}{CLR_BLUE}================================================================================{CLR_RESET}")
+    debug_log(f"Successfully rendered {step_count} transcript steps (token calls: {t_calls}, in={t_in_total}, cache={t_cache_total}, out={t_out_total}).")
 
 def main():
     global DEBUG_MODE
